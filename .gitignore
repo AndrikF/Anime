@@ -56,7 +56,9 @@ temp/
 
 # Build outputs
 dist/
+out/
 build/
+downloads/
 
 # Session files
 *.session

@@ -110,7 +110,7 @@ function loadUpdaterRepo() {
       if (m) return m[1];
     }
   } catch (_) {}
-  return '';
+  return 'AndrikF/Anime';
 }
 
 function saveUpdaterRepo(repo) {

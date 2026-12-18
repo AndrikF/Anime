@@ -1,7 +1,8 @@
 {
   "name": "anime1v-desktop",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "App de escritorio para ver anime con motor Anime1v",
+  "repository": "https://github.com/AndrikF/Anime",
   "main": "out/main/index.js",
   "type": "commonjs",
   "scripts": {
