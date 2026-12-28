@@ -18,6 +18,7 @@ const api = {
   chooseDownloadsDir: () => ipcRenderer.invoke('anime:chooseDownloadsDir'),
   getPlayerProgress: () => ipcRenderer.invoke('player:getProgress'),
   seekPlayerTo: (seconds) => ipcRenderer.invoke('player:seekTo', seconds),
+  syncFullscreenOverlay: (payload) => ipcRenderer.invoke('player:syncFullscreenOverlay', payload),
   setPlayerPlaybackRate: (rate) => ipcRenderer.invoke('player:setPlaybackRate', rate),
   exportBackup: (jsonString) => ipcRenderer.invoke('backup:export', jsonString),
   importBackup: () => ipcRenderer.invoke('backup:import'),

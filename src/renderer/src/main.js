@@ -364,17 +364,16 @@ document.addEventListener('click', (e) => {
     }
 });
 
-// ─── Debounced search while typing ───────────────────────────────────────────
+// ─── Search input dropdown behavior (search only on Enter or button click) ───
 let searchDebounceTimer = null;
 searchInput.addEventListener('input', () => {
     clearTimeout(searchDebounceTimer);
     const query = searchInput.value.trim();
-    if (query.length < 2) {
+    if (!query) {
         renderSearchHistoryDropdown();
-        return;
+    } else {
+        hideSearchHistoryDropdown();
     }
-    hideSearchHistoryDropdown();
-    searchDebounceTimer = setTimeout(() => performSearch(), 400);
 });
 
 // ─── Search ───────────────────────────────────────────────────────────────────
@@ -408,6 +407,17 @@ async function performSearch(customQuery = null, filterLetter = null) {
                 const title = a.title.toLowerCase().trim().replace(/^["'\[\(]+/, '');
                 return filterLetter === '#' ? /^[0-9\W_]/.test(title) : title.startsWith(letter);
             });
+        } else if (query && results.length > 1) {
+            const scored = results.map((item) => ({
+                item,
+                score: scoreTitleMatch(query, item.title, item.type)
+            }));
+            scored.sort((a, b) => b.score - a.score);
+            const topScore = scored[0]?.score || 0;
+            const filtered = topScore >= 0.45
+                ? scored.filter((s) => s.score >= 0.24)
+                : scored;
+            results = (filtered.length > 0 ? filtered : scored).map((s) => s.item);
         }
 
         allResults = results;
@@ -498,7 +508,7 @@ window.deleteLocalEpisode = async (epNum, btnElement) => {
         const slug = cleanUrl.split('/').pop();
         const success = await window.api.deleteDownloadedFile({ slug, title: currentAnimeData.title, epNum });
         if (success) {
-            displayAnimeDetails(currentAnimeData);
+            displayAnimeDetails(currentAnimeData, { preserveScroll: true });
         } else {
             showToast('Error al borrar. El archivo puede estar en uso.', 'error');
         }
@@ -680,7 +690,7 @@ window.applyMarkWatchedUpTo = () => {
     markEpisodesWatchedBatch(toMark, () => {
         showToast(`Marcados ${toMark.length} episodios como vistos (hasta Ep. ${targetNum})`, 'success');
         autoUpdateMALProgress(currentAnimeData, targetNum);
-        displayAnimeDetails(currentAnimeData);
+        displayAnimeDetails(currentAnimeData, { preserveScroll: true });
     });
 };
 
@@ -689,11 +699,54 @@ window.clearWatchedForCurrentAnime = () => {
     const allUrls = currentAnimeData.episodes.map((ep) => ep.url);
     unmarkEpisodesWatchedBatch(allUrls, () => {
         showToast('Episodios desmarcados como no vistos', 'info');
-        displayAnimeDetails(currentAnimeData);
+        displayAnimeDetails(currentAnimeData, { preserveScroll: true });
     });
 };
 
-async function displayAnimeDetails(anime) {
+function refreshCurrentAnimeProgressInPlace() {
+    const anime = currentAnimeData;
+    if (!anime || !Array.isArray(anime.episodes) || !infoView?.classList.contains('active')) return;
+
+    const mainWrapper = document.querySelector('.main-wrapper');
+    const savedScrollTop = mainWrapper ? mainWrapper.scrollTop : 0;
+
+    renderEpisodesGrid(anime, currentAnimeDownloadedEps);
+
+    const totalEps = anime.episodes.length;
+    const watchedCount = anime.episodes.filter(ep => watchedEpisodes.includes(ep.url)).length;
+    const progressPct = totalEps > 0 ? Math.round((watchedCount / totalEps) * 100) : 0;
+    const nextEpIdx = anime.episodes.findIndex(ep => !watchedEpisodes.includes(ep.url));
+    const primaryEp = nextEpIdx !== -1 ? anime.episodes[nextEpIdx] : anime.episodes[0];
+    const primaryEpProg = primaryEp && !watchedEpisodes.includes(primaryEp.url) ? getEpisodeProgress(primaryEp.url) : null;
+
+    const progressMetaSpan = animeDetails.querySelector('.details-progress-meta span:last-child');
+    if (progressMetaSpan) {
+        progressMetaSpan.textContent = `${watchedCount} / ${totalEps} vistos (${progressPct}%)`;
+    }
+    const progressFill = animeDetails.querySelector('.details-progress-fill');
+    if (progressFill) {
+        progressFill.style.width = `${progressPct}%`;
+    }
+
+    const playCta = animeDetails.querySelector('.details-play-cta');
+    if (playCta && primaryEp) {
+        const labelSpan = playCta.querySelector('span');
+        if (labelSpan) {
+            labelSpan.textContent = primaryEpProg
+                ? `Reanudar Ep. ${primaryEp.number} (${formatPlaybackTime(primaryEpProg.currentTime)})`
+                : (watchedCount > 0 && nextEpIdx !== -1 ? `Continuar Ep. ${primaryEp.number}` : `Ver Episodio ${primaryEp.number}`);
+        }
+        playCta.onclick = () => playEpisode(primaryEp.url, primaryEp.number);
+    }
+
+    if (mainWrapper) {
+        mainWrapper.scrollTop = savedScrollTop;
+    }
+}
+
+async function displayAnimeDetails(anime, { preserveScroll = false } = {}) {
+    const mainWrapper = document.querySelector('.main-wrapper');
+    const savedScrollTop = preserveScroll && mainWrapper ? mainWrapper.scrollTop : 0;
     const isSameAnime = currentAnimeData && currentAnimeData.url === anime.url;
     if (!isSameAnime) {
         episodeFilterQuery = '';
@@ -703,7 +756,9 @@ async function displayAnimeDetails(anime) {
 
     currentAnimeData = anime;
     showLoading(true);
-    switchView('info');
+    if (!preserveScroll || !infoView.classList.contains('active')) {
+        switchView('info');
+    }
     
     // Detect downloaded episodes
     let downloadedEps = [];
@@ -1190,6 +1245,11 @@ async function displayAnimeDetails(anime) {
     }
 
     showLoading(false);
+    if (preserveScroll && mainWrapper) {
+        requestAnimationFrame(() => {
+            mainWrapper.scrollTop = savedScrollTop;
+        });
+    }
 }
 
 // ─── Play Episode ─────────────────────────────────────────────────────────────
@@ -1243,9 +1303,33 @@ if (playerExternalBtn) {
     };
 }
 
+let lastFsOverlaySignature = '';
+
+function syncIframeFullscreenOverlay(resetDismissed = false) {
+    if (!window.api?.syncFullscreenOverlay) return;
+    if (videoContainer.querySelector('video')) return;
+
+    const skipActive = Boolean(activeAniSkipInterval && playerAniSkipOverlay && playerAniSkipOverlay.style.display !== 'none');
+    const nextActive = Boolean(playerNextOverlay && playerNextOverlay.style.display !== 'none');
+    const payload = {
+        resetDismissed: Boolean(resetDismissed),
+        skipActive,
+        skipLabel: activeAniSkipInterval?.label || '',
+        skipEndTime: activeAniSkipInterval?.endTime || 0,
+        skipType: activeAniSkipInterval?.skipType || '',
+        nextActive,
+        nextLabel: playerNextLabel?.textContent || ''
+    };
+    const sig = JSON.stringify(payload);
+    if (!resetDismissed && sig === lastFsOverlaySignature) return;
+    lastFsOverlaySignature = sig;
+    window.api.syncFullscreenOverlay(payload).catch(() => {});
+}
+
 function hideAniSkipOverlay() {
     activeAniSkipInterval = null;
     if (playerAniSkipOverlay) playerAniSkipOverlay.style.display = 'none';
+    syncIframeFullscreenOverlay(false);
 }
 
 async function seekPlayerAbsolute(targetSec, label = '') {
@@ -1297,12 +1381,15 @@ function updateAniSkipOverlay(currentTime, duration) {
         };
     }
     playerAniSkipOverlay.style.display = 'flex';
+    syncIframeFullscreenOverlay(false);
 }
 
 async function loadAniSkipForEpisode(epNum) {
     currentAniSkipIntervals = [];
     aniSkipDismissedTypes = new Set();
+    lastFsOverlaySignature = '';
     hideAniSkipOverlay();
+    syncIframeFullscreenOverlay(true);
 
     const parsedEp = parseInt(epNum, 10);
     if (!Number.isFinite(parsedEp) || parsedEp <= 0) return;
@@ -1338,6 +1425,7 @@ function hideNextEpisodeOverlay() {
         nextEpOverlayTimer = null;
     }
     if (playerNextOverlay) playerNextOverlay.style.display = 'none';
+    syncIframeFullscreenOverlay(false);
 }
 
 function getNextEpisodeForUrl(epUrl) {
@@ -1364,6 +1452,7 @@ function maybeShowNextEpisodeOverlay(epUrl, currentTime, duration) {
     if (playerNextCountdown) playerNextCountdown.textContent = String(secondsLeft);
     if (playerNextBarFill) playerNextBarFill.style.width = '100%';
     playerNextOverlay.style.display = 'flex';
+    syncIframeFullscreenOverlay(false);
 
     if (playerNextNowBtn) {
         playerNextNowBtn.onclick = () => {
@@ -1516,6 +1605,22 @@ function startIframeProgressTracker(epUrl, epNum) {
         try {
             const prog = await window.api.getPlayerProgress();
             if (!prog || !Number.isFinite(prog.duration) || prog.duration <= 30) return;
+
+            // Sync actions & dismissals triggered inside fullscreen iframe overlay
+            if (Array.isArray(prog.dismissedSkips)) {
+                prog.dismissedSkips.forEach((t) => aniSkipDismissedTypes.add(t));
+            }
+            if (prog.requestedAction === 'next') {
+                const nextEp = getNextEpisodeForUrl(epUrl);
+                if (nextEp) {
+                    hideNextEpisodeOverlay();
+                    playEpisode(nextEp.url, nextEp.number);
+                    return;
+                }
+            } else if (prog.requestedAction === 'cancel-next') {
+                nextEpDismissedForUrl = epUrl;
+                hideNextEpisodeOverlay();
+            }
 
             if (!state.hasResumed && state.resumeTarget > 5) {
                 state.seekAttempts += 1;
@@ -1868,8 +1973,12 @@ async function playEpisode(url, epNum) {
                             break;
                         case 'f':
                             e.preventDefault();
-                            if (document.fullscreenElement) document.exitFullscreen();
-                            else video.requestFullscreen();
+                            if (document.fullscreenElement) {
+                                document.exitFullscreen();
+                            } else {
+                                const stage = playerModal.querySelector('.modal-content') || video;
+                                stage.requestFullscreen();
+                            }
                             break;
                         case 'm':
                             e.preventDefault();
@@ -1994,9 +2103,9 @@ async function closePlayerModal() {
     playerModal.classList.remove('modal-open');
     videoContainer.innerHTML = '';
 
-    // Refresh episode progress bars & Hero resume CTA immediately on close
+    // Refresh episode progress bars & Hero resume CTA in-place WITHOUT scrolling back to top
     if (currentAnimeData && infoView && infoView.classList.contains('active')) {
-        displayAnimeDetails(currentAnimeData);
+        refreshCurrentAnimeProgressInPlace();
     } else if (homeView && homeView.classList.contains('active')) {
         renderContinueWatchingStrip();
     }
@@ -2619,7 +2728,7 @@ if (saveNewColBtn) {
 window.playEpisode = playEpisode;
 window.showAnimeInfo = showAnimeInfo;
 window.toggleFavorite = () => toggleFavorite(null, currentAnimeData, providerSelect.value, () => {
-    displayAnimeDetails(currentAnimeData);
+    displayAnimeDetails(currentAnimeData, { preserveScroll: true });
     updateSidebarWidgets();
 });
 window.switchView = switchView;
@@ -3375,10 +3484,183 @@ window.incrementMALProgress = async (malId, currentWatched, totalEpisodes) => {
     }
 };
 
-window.searchAndPlayAnimeMAL = (title, malId) => {
-    localStorage.setItem(`mal-relation-${title.toLowerCase().trim()}`, malId);
-    searchInput.value = title;
-    performSearch(title);
+function normalizeTitleForMatch(str) {
+    return String(str || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/\b2nd\s+season\b/g, 'season 2')
+        .replace(/\b3rd\s+season\b/g, 'season 3')
+        .replace(/\b4th\s+season\b/g, 'season 4')
+        .replace(/\b5th\s+season\b/g, 'season 5')
+        .replace(/\bs(\d+)\b/g, 'season $1')
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+}
+
+function extractSeasonTag(normTitle) {
+    const m = normTitle.match(/\bseason\s+(\d+)\b/) || normTitle.match(/\bpart\s+(\d+)\b/);
+    if (m) return `s${m[1]}`;
+    const roman = normTitle.match(/\b(ii|iii|iv|v)$/);
+    if (roman) {
+        const map = { ii: 's2', iii: 's3', iv: 's4', v: 's5' };
+        return map[roman[1]] || null;
+    }
+    const trailingNum = normTitle.match(/\s([2-9])$/);
+    if (trailingNum) return `s${trailingNum[1]}`;
+    return null;
+}
+
+function isMovieOrOvaTag(normTitle, typeStr = '') {
+    const cleanType = String(typeStr || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    const combined = `${normTitle} ${cleanType}`;
+    if (/\b(pelicula|movie|gekijouban)\b/.test(combined)) return 'movie';
+    if (/\b(ova|oad)\b/.test(combined)) return 'ova';
+    if (/\b(especial|special)\b/.test(combined)) return 'special';
+    return 'tv';
+}
+
+const TITLE_STOPWORDS = new Set(['no', 'wa', 'wo', 'ga', 'ni', 'de', 'to', 'ka', 'mo', 'the', 'of', 'in', 'to', 'and', 'la', 'el', 'los', 'las', 'del']);
+
+function scoreTitleMatch(targetTitle, candidateTitle, candidateType = '') {
+    const tNorm = normalizeTitleForMatch(targetTitle);
+    const cNorm = normalizeTitleForMatch(candidateTitle);
+    if (!tNorm || !cNorm) return 0;
+    if (tNorm === cNorm) return 1.0;
+
+    const tokenize = (s) => {
+        const raw = s.split(' ').filter((w) => w.length >= 2);
+        const filtered = raw.filter((w) => !TITLE_STOPWORDS.has(w));
+        return filtered.length > 0 ? filtered : raw;
+    };
+
+    const tWords = tokenize(tNorm);
+    const cWords = tokenize(cNorm);
+    if (tWords.length === 0 || cWords.length === 0) return 0;
+
+    const tSet = new Set(tWords);
+    const cSet = new Set(cWords);
+    let overlap = 0;
+    for (const w of tSet) {
+        if (cSet.has(w)) overlap++;
+    }
+
+    // Dice/F1 similarity over meaningful unique tokens
+    let score = (2 * overlap) / (tSet.size + cSet.size);
+
+    // Prefix / containment boost only when lengths are very close
+    if (cNorm.startsWith(tNorm) || tNorm.startsWith(cNorm)) {
+        const lenRatio = Math.min(tNorm.length, cNorm.length) / Math.max(tNorm.length, cNorm.length);
+        score = Math.max(score, 0.50 + lenRatio * 0.42);
+    }
+
+    // Penalize season mismatches (e.g. clicking Season 1 shouldn't open Season 2)
+    const tSeason = extractSeasonTag(tNorm);
+    const cSeason = extractSeasonTag(cNorm);
+    if (tSeason !== cSeason) {
+        score -= 0.35;
+    }
+
+    // Penalize Movie/OVA when searching for a base TV series (and vice versa)
+    const tKind = isMovieOrOvaTag(tNorm);
+    const cKind = isMovieOrOvaTag(cNorm, candidateType);
+    if (tKind !== cKind) {
+        score -= 0.30;
+    }
+
+    return Math.max(0, Math.min(1, score));
+}
+
+window.searchAndPlayAnimeMAL = async (title, malId) => {
+    const cleanTitle = String(title || '').trim();
+    if (!cleanTitle) return;
+    if (malId) {
+        localStorage.setItem(`mal-relation-${cleanTitle.toLowerCase()}`, String(malId));
+    }
+
+    const providerKey = providerSelect.value;
+    const queriesToTry = [cleanTitle];
+    const beforeColon = cleanTitle.split(/[:–—]/)[0].trim();
+    if (beforeColon.length >= 4 && beforeColon !== cleanTitle) {
+        queriesToTry.push(beforeColon);
+    }
+
+    showLoading(true);
+    try {
+        let best = null;
+        let lastResults = [];
+        let lastResponse = null;
+
+        for (const q of queriesToTry) {
+            const cacheKey = `${providerKey}:${q.toLowerCase()}`;
+            let response = getCachedValue(searchCache, cacheKey, CACHE_TTL_SEARCH);
+            if (!response) {
+                response = await window.api.searchAnime(q, providerKey);
+                if (response) setCachedValue(searchCache, cacheKey, response);
+            }
+            const results = response?.data?.results || [];
+            if (results.length > 0) {
+                lastResults = results;
+                lastResponse = response;
+                for (const item of results) {
+                    const sc = scoreTitleMatch(cleanTitle, item.title, item.type);
+                    if (!best || sc > best.score) {
+                        best = { item, score: sc, response };
+                    }
+                }
+                if (best && best.score >= 0.80) break;
+            }
+        }
+
+        // Direct open when there is a confident match!
+        if (best && best.score >= 0.80 && best.item?.url) {
+            if (malId && best.item.title) {
+                localStorage.setItem(`mal-relation-${best.item.title.toLowerCase().trim()}`, String(malId));
+            }
+            if (best.response?.fallbackFrom && best.response?.providerId) {
+                syncProviderSelection(best.response.providerId, false);
+            }
+            await showAnimeInfo(best.item.url);
+            return;
+        }
+
+        // Otherwise fall back to search results view (sorted by relevance)
+        showLoading(false);
+        searchInput.value = cleanTitle;
+        if (lastResults.length > 0 && lastResponse) {
+            const scored = lastResults
+                .map((item) => ({ item, score: scoreTitleMatch(cleanTitle, item.title, item.type) }))
+                .sort((a, b) => b.score - a.score);
+            const filtered = (scored[0]?.score || 0) >= 0.4
+                ? scored.filter((s) => s.score >= 0.22)
+                : scored;
+            allResults = (filtered.length > 0 ? filtered : scored).map((s) => s.item);
+            currentPage = 1;
+            switchView('search-results');
+            const searchGrid = document.getElementById('search-results-grid');
+            const searchTitle = document.getElementById('search-results-title');
+            const searchCount = document.getElementById('search-results-count');
+            if (searchTitle) searchTitle.textContent = cleanTitle;
+            if (searchCount) searchCount.textContent = `${allResults.length} resultado${allResults.length === 1 ? '' : 's'}${lastResponse.source ? ` • ${lastResponse.source}` : ''}`;
+            document.querySelectorAll('#search-provider-pills .provider-chip').forEach(chip => {
+                chip.classList.toggle('active', chip.dataset.prov === lastResponse.providerId);
+                chip.onclick = () => {
+                    syncProviderSelection(chip.dataset.prov, false);
+                    performSearch(cleanTitle);
+                };
+            });
+            renderResults(allResults, searchGrid, currentPage, resultsPerPage, 'search-page-info');
+            updateSearchPagination();
+            scrollToTop();
+            showToast('Elige la versión exacta del anime en los resultados.', 'info');
+        } else {
+            performSearch(cleanTitle);
+        }
+    } catch (error) {
+        showLoading(false);
+        searchInput.value = cleanTitle;
+        performSearch(cleanTitle);
+    }
 };
 
 window.showMALDetails = (malId) => {

@@ -459,20 +459,27 @@ ipcMain.handle('player:getProgress', async (event) => {
       try {
         const result = await frame.executeJavaScript(`(() => {
           try {
+            const extra = () => {
+              const req = window.__a1vRequestedAction || null;
+              if (req) window.__a1vRequestedAction = null;
+              const dismissed = window.__a1vDismissedSkips ? Object.keys(window.__a1vDismissedSkips) : [];
+              const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+              return { requestedAction: req, dismissedSkips: dismissed, isFullscreen: isFs };
+            };
             if (typeof window.jwplayer === 'function') {
               const p = window.jwplayer();
               if (p && typeof p.getPosition === 'function' && typeof p.getDuration === 'function') {
                 const d = Number(p.getDuration());
                 const t = Number(p.getPosition());
                 if (Number.isFinite(d) && d > 30 && Number.isFinite(t)) {
-                  return { currentTime: t, duration: d, paused: p.getState ? p.getState() !== 'playing' : false, engine: 'jwplayer' };
+                  return { currentTime: t, duration: d, paused: p.getState ? p.getState() !== 'playing' : false, engine: 'jwplayer', ...extra() };
                 }
               }
             }
             const videos = Array.from(document.querySelectorAll('video'));
             for (const v of videos) {
               if (v && Number.isFinite(v.duration) && v.duration > 30) {
-                return { currentTime: Number(v.currentTime) || 0, duration: Number(v.duration), paused: Boolean(v.paused), engine: 'html5' };
+                return { currentTime: Number(v.currentTime) || 0, duration: Number(v.duration), paused: Boolean(v.paused), engine: 'html5', ...extra() };
               }
             }
           } catch (_) {}
@@ -521,6 +528,245 @@ ipcMain.handle('player:seekTo', async (event, seconds) => {
           return false;
         })()`, false);
         if (ok) return true;
+      } catch (_) {}
+    }
+  } catch (_) {}
+  return false;
+})
+
+ipcMain.handle('player:syncFullscreenOverlay', async (event, payload = {}) => {
+  try {
+    const mainFrame = event.sender.mainFrame;
+    if (!mainFrame) return false;
+    const subframes = mainFrame.framesInSubtree.filter((f) => f !== mainFrame);
+
+    for (const frame of subframes) {
+      try {
+        const applied = await frame.executeJavaScript(`(() => {
+          try {
+            const hasPlayer = (typeof window.jwplayer === 'function') || document.querySelectorAll('video').length > 0;
+            if (!hasPlayer) return false;
+
+            const state = ${JSON.stringify(payload)};
+            if (state.resetDismissed) {
+              window.__a1vDismissedSkips = {};
+              window.__a1vNextDismissed = false;
+            }
+            window.__a1vOverlayState = { ...(window.__a1vOverlayState || {}), ...state };
+            window.__a1vDismissedSkips = window.__a1vDismissedSkips || {};
+
+            const doSeek = (targetSec) => {
+              const sec = Math.max(0, Number(targetSec) || 0);
+              try {
+                if (typeof window.jwplayer === 'function') {
+                  const p = window.jwplayer();
+                  if (p && typeof p.seek === 'function') { p.seek(sec); return true; }
+                }
+              } catch (_) {}
+              const vids = Array.from(document.querySelectorAll('video'));
+              for (const v of vids) {
+                if (v && Number.isFinite(v.duration) && v.duration > 10) {
+                  v.currentTime = Math.min(sec, Math.max(0, v.duration - 2));
+                  return true;
+                }
+              }
+              return false;
+            };
+
+            const removeEl = (id) => {
+              const el = document.getElementById(id);
+              if (el && el.parentNode) el.parentNode.removeChild(el);
+            };
+
+            window.__a1vRenderFsOverlay = () => {
+              const st = window.__a1vOverlayState || {};
+              const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+              if (!fsEl || fsEl.tagName === 'VIDEO') {
+                removeEl('a1v-fs-skip-wrap');
+                removeEl('a1v-fs-next-wrap');
+                return;
+              }
+
+              // 1. Skip OP / ED Pill inside Fullscreen
+              const showSkip = Boolean(st.skipActive && st.skipType && !window.__a1vDismissedSkips[st.skipType]);
+              if (!showSkip) {
+                removeEl('a1v-fs-skip-wrap');
+              } else {
+                let wrap = document.getElementById('a1v-fs-skip-wrap');
+                if (!wrap) {
+                  wrap = document.createElement('div');
+                  wrap.id = 'a1v-fs-skip-wrap';
+                  wrap.style.cssText = [
+                    'position:fixed !important',
+                    'left:28px !important',
+                    'bottom:88px !important',
+                    'z-index:2147483647 !important',
+                    'display:flex !important',
+                    'align-items:center !important',
+                    'gap:6px !important',
+                    'padding:5px 8px 5px 6px !important',
+                    'border-radius:999px !important',
+                    'background:rgba(15,23,42,0.92) !important',
+                    'border:1px solid rgba(255,255,255,0.25) !important',
+                    'backdrop-filter:blur(12px) !important',
+                    'box-shadow:0 12px 32px rgba(0,0,0,0.65) !important',
+                    'pointer-events:auto !important',
+                    'font-family:system-ui,-apple-system,Segoe UI,sans-serif !important'
+                  ].join(';');
+
+                  const btn = document.createElement('button');
+                  btn.id = 'a1v-fs-skip-btn';
+                  btn.type = 'button';
+                  btn.style.cssText = [
+                    'background:linear-gradient(135deg,#8b5cf6,#6366f1) !important',
+                    'color:#ffffff !important',
+                    'border:none !important',
+                    'border-radius:999px !important',
+                    'padding:8px 18px !important',
+                    'font-size:14px !important',
+                    'font-weight:700 !important',
+                    'cursor:pointer !important',
+                    'line-height:1.2 !important'
+                  ].join(';');
+                  btn.onclick = (ev) => {
+                    ev.stopPropagation();
+                    const cur = window.__a1vOverlayState || {};
+                    if (cur.skipType) window.__a1vDismissedSkips[cur.skipType] = true;
+                    doSeek(Math.ceil(Number(cur.skipEndTime) || 0));
+                    removeEl('a1v-fs-skip-wrap');
+                  };
+
+                  const closeBtn = document.createElement('button');
+                  closeBtn.type = 'button';
+                  closeBtn.textContent = '×';
+                  closeBtn.title = 'Ocultar';
+                  closeBtn.style.cssText = [
+                    'background:transparent !important',
+                    'border:none !important',
+                    'color:#cbd5e1 !important',
+                    'font-size:18px !important',
+                    'width:28px !important',
+                    'height:28px !important',
+                    'border-radius:50% !important',
+                    'cursor:pointer !important',
+                    'display:inline-flex !important',
+                    'align-items:center !important',
+                    'justify-content:center !important'
+                  ].join(';');
+                  closeBtn.onclick = (ev) => {
+                    ev.stopPropagation();
+                    const cur = window.__a1vOverlayState || {};
+                    if (cur.skipType) window.__a1vDismissedSkips[cur.skipType] = true;
+                    removeEl('a1v-fs-skip-wrap');
+                  };
+
+                  wrap.appendChild(btn);
+                  wrap.appendChild(closeBtn);
+                }
+                if (wrap.parentNode !== fsEl) fsEl.appendChild(wrap);
+                const btnEl = document.getElementById('a1v-fs-skip-btn');
+                if (btnEl) btnEl.textContent = '⏭ ' + (st.skipLabel || 'Saltar Opening');
+              }
+
+              // 2. Next Episode Pill inside Fullscreen
+              const showNext = Boolean(st.nextActive && !window.__a1vNextDismissed);
+              if (!showNext) {
+                removeEl('a1v-fs-next-wrap');
+              } else {
+                let nWrap = document.getElementById('a1v-fs-next-wrap');
+                if (!nWrap) {
+                  nWrap = document.createElement('div');
+                  nWrap.id = 'a1v-fs-next-wrap';
+                  nWrap.style.cssText = [
+                    'position:fixed !important',
+                    'right:28px !important',
+                    'bottom:88px !important',
+                    'z-index:2147483647 !important',
+                    'display:flex !important',
+                    'align-items:center !important',
+                    'gap:8px !important',
+                    'padding:8px 10px 8px 14px !important',
+                    'border-radius:14px !important',
+                    'background:rgba(15,23,42,0.92) !important',
+                    'border:1px solid rgba(255,255,255,0.22) !important',
+                    'backdrop-filter:blur(12px) !important',
+                    'box-shadow:0 12px 32px rgba(0,0,0,0.65) !important',
+                    'pointer-events:auto !important',
+                    'font-family:system-ui,-apple-system,Segoe UI,sans-serif !important'
+                  ].join(';');
+
+                  const nBtn = document.createElement('button');
+                  nBtn.id = 'a1v-fs-next-btn';
+                  nBtn.type = 'button';
+                  nBtn.style.cssText = [
+                    'background:linear-gradient(135deg,#8b5cf6,#38bdf8) !important',
+                    'color:#ffffff !important',
+                    'border:none !important',
+                    'border-radius:10px !important',
+                    'padding:8px 16px !important',
+                    'font-size:13px !important',
+                    'font-weight:700 !important',
+                    'cursor:pointer !important'
+                  ].join(';');
+                  nBtn.onclick = (ev) => {
+                    ev.stopPropagation();
+                    window.__a1vRequestedAction = 'next';
+                    removeEl('a1v-fs-next-wrap');
+                  };
+
+                  const nClose = document.createElement('button');
+                  nClose.type = 'button';
+                  nClose.textContent = '×';
+                  nClose.style.cssText = [
+                    'background:transparent !important',
+                    'border:none !important',
+                    'color:#cbd5e1 !important',
+                    'font-size:18px !important',
+                    'width:28px !important',
+                    'height:28px !important',
+                    'border-radius:50% !important',
+                    'cursor:pointer !important'
+                  ].join(';');
+                  nClose.onclick = (ev) => {
+                    ev.stopPropagation();
+                    window.__a1vNextDismissed = true;
+                    window.__a1vRequestedAction = 'cancel-next';
+                    removeEl('a1v-fs-next-wrap');
+                  };
+
+                  nWrap.appendChild(nBtn);
+                  nWrap.appendChild(nClose);
+                }
+                if (nWrap.parentNode !== fsEl) fsEl.appendChild(nWrap);
+                const nBtnEl = document.getElementById('a1v-fs-next-btn');
+                if (nBtnEl) nBtnEl.textContent = '▶ Siguiente: ' + (st.nextLabel || 'Episodio');
+              }
+            };
+
+            if (!window.__a1vFsListenerInstalled) {
+              window.__a1vFsListenerInstalled = true;
+              const onFsChange = () => window.__a1vRenderFsOverlay && window.__a1vRenderFsOverlay();
+              document.addEventListener('fullscreenchange', onFsChange);
+              document.addEventListener('webkitfullscreenchange', onFsChange);
+              document.addEventListener('keydown', (e) => {
+                if (e.key && e.key.toLowerCase() === 's') {
+                  const st = window.__a1vOverlayState || {};
+                  if (st.skipActive && st.skipEndTime) {
+                    e.preventDefault();
+                    if (st.skipType) window.__a1vDismissedSkips[st.skipType] = true;
+                    doSeek(Math.ceil(Number(st.skipEndTime)));
+                    removeEl('a1v-fs-skip-wrap');
+                  }
+                }
+              });
+            }
+
+            window.__a1vRenderFsOverlay();
+            return true;
+          } catch (_) {}
+          return false;
+        })()`, false);
+        if (applied) return true;
       } catch (_) {}
     }
   } catch (_) {}
